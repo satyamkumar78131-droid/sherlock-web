@@ -11,6 +11,8 @@ koi login nahi, sirf public profile URLs check hoti hain.
 import json
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -18,10 +20,6 @@ import uuid
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
-
-from sherlock_project.notify import QueryNotify
-from sherlock_project.result import QueryStatus
-from sherlock_project.sherlock import sherlock as run_sherlock
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "data.json")
@@ -46,42 +44,88 @@ class SearchRequest(BaseModel):
     username: str = ""
 
 
-class _ProgressNotify(QueryNotify):
-    """Har site ka result aate hi job me gin lo (live progress)."""
 
-    def __init__(self, job):
-        super().__init__()
-        self.job = job
-
-    def update(self, result):
-        job = self.job
-        with JOBS_LOCK:
-            job["checked"] += 1
-            if result.status == QueryStatus.CLAIMED:
-                job["found"].append({
-                    "site": result.site_name,
-                    "url": result.site_url_user,
-                })
+def _read_progress(prog_file):
+    try:
+        with open(prog_file, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
 
 
 def _run_scan(job_id, username):
     job = JOBS[job_id]
+    errors = []
+    # Scan 4 hisso me, har hissa ALAG process me (scan_chunk.py):
+    # ek hi process me memory ~100MB per chunk badhti hai aur wapas
+    # kam nahi hoti — 462 sites pe peak ~500MB, Render 512MB plan
+    # OOM kill kar deta tha. Alag process khatam hote hi OS memory
+    # wapas le leta hai; server hamesha ~100MB pe rehta hai.
+    items = list(SITE_DATA.items())
+    n = 4
+    chunk = (len(items) + n - 1) // n
+    base_checked = 0
+    tmp_files = []
     try:
-        run_sherlock(
-            username,
-            SITE_DATA,
-            _ProgressNotify(job),
-            timeout=10,
-        )
-        with JOBS_LOCK:
-            job["status"] = "done"
-    except Exception as e:
-        with JOBS_LOCK:
-            job["status"] = "error"
-            job["error"] = str(e)[:200]
+        for i in range(n):
+            part = dict(items[i * chunk:(i + 1) * chunk])
+            if not part:
+                continue
+            chunk_file = f"/tmp/sherlock-{job_id}-{i}.json"
+            out_file = f"/tmp/sherlock-{job_id}-{i}.jsonl"
+            prog_file = f"/tmp/sherlock-{job_id}-{i}.prog"
+            tmp_files += [chunk_file, out_file, prog_file]
+            with open(chunk_file, "w", encoding="utf-8") as f:
+                json.dump(part, f)
+            for f in (out_file, prog_file):
+                try:
+                    os.remove(f)
+                except FileNotFoundError:
+                    pass
+            try:
+                p = subprocess.Popen(
+                    [sys.executable, os.path.join(BASE_DIR, "scan_chunk.py"),
+                     username, chunk_file, out_file, prog_file],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                deadline = time.time() + 240
+                while p.poll() is None:
+                    prog = _read_progress(prog_file)
+                    if prog:
+                        with JOBS_LOCK:
+                            job["checked"] = base_checked + prog["checked"]
+                    if time.time() > deadline:
+                        p.kill()
+                        errors.append(f"chunk {i} timeout")
+                        break
+                    time.sleep(1)
+                if p.returncode not in (0, None):
+                    errors.append(f"chunk {i} exit {p.returncode}")
+                try:
+                    with open(out_file, "r", encoding="utf-8") as f:
+                        for line in f:
+                            with JOBS_LOCK:
+                                job["found"].append(json.loads(line))
+                except FileNotFoundError:
+                    pass
+                prog = _read_progress(prog_file)
+                done_in_chunk = prog["checked"] if prog else 0
+                base_checked += done_in_chunk
+                with JOBS_LOCK:
+                    job["checked"] = base_checked
+            except Exception as e:
+                errors.append(str(e)[:100])
     finally:
-        with JOBS_LOCK:
-            job["finished"] = time.time()
+        for f in tmp_files:
+            try:
+                os.remove(f)
+            except FileNotFoundError:
+                pass
+    with JOBS_LOCK:
+        job["status"] = "done" if job["checked"] >= TOTAL_SITES else "error"
+        if errors:
+            job["error"] = "; ".join(errors)[:200]
+        job["finished"] = time.time()
 
 
 @app.get("/health")
@@ -175,16 +219,20 @@ async function go(){
   if(!r.ok){ document.getElementById('status').textContent=d.detail||'Error'; document.getElementById('go').disabled=false; return; }
   const id=d.job_id;
   if(timer) clearInterval(timer);
+  let fails=0;
   timer=setInterval(async ()=>{
-    const res=await fetch('/api/job/'+id);
-    const j=await res.json();
+    let res,j;
+    try{ res=await fetch('/api/job/'+id); j=await res.json(); }
+    catch(e){ fails++; if(fails>=3){ clearInterval(timer); document.getElementById('status').textContent='Server restart ho gaya — dobara Search dabao.'; document.getElementById('go').disabled=false; } return; }
+    if(!res.ok){ fails++; if(fails>=3){ clearInterval(timer); document.getElementById('status').textContent='Server restart ho gaya — dobara Search dabao.'; document.getElementById('go').disabled=false; } return; }
+    fails=0;
     document.getElementById('bar').style.width=Math.round(j.checked/j.total*100)+'%';
     document.getElementById('status').textContent=
       j.status==='running' ? `Check ho raha hai… ${j.checked}/${j.total} sites` :
       j.status==='done' ? `Ho gaya — ${j.found.length} accounts mile (${j.checked} sites checked)` :
       ('Error: '+(j.error||'fail'));
     document.getElementById('out').innerHTML=j.found.map(f=>
-      `<div class="card"><a href="${f.url}" target="_blank" rel="noopener">${f.site}</a><small>${f.url}</small></div>`).join('')
+      `<div class="card"><a href="${f.url}" target="_blank" rel="noopener">${f.site} ↗</a></div>`).join('')
       || (j.status==='done' ? '<p class="muted">Kahin account nahi mila.</p>' : '');
     if(j.status!=='running'){ clearInterval(timer); document.getElementById('go').disabled=false; }
   },1500);

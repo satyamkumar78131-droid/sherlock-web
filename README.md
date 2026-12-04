@@ -25,3 +25,4 @@ Phir browser me `http://localhost:8000` kholo, username daalo, Search dabao.
 
 - Kuch results galat bhi ho sakte hain (Sherlock ki detection heuristic hai) — link khol ke khud check karo.
 - Apna username ya permission wala username hi dhoondo.
+- Library `sherlock_project/` repo me vendored hai (MIT) — ek patch ke saath: har site ka pura page HTML store nahi hota, warna scan 512MB free plan pe OOM ho ke server restart kar deta tha. Scan 4 hisso me chalta hai, isliye poora 462-site scan ek baar me complete hota hai.

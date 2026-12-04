@@ -1,3 +1,7 @@
 fastapi
 uvicorn
-sherlock-project
+pandas
+requests
+requests-futures
+colorama
+tomli
