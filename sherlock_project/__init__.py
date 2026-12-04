@@ -15,10 +15,18 @@ def get_version() -> str:
     try:
         return pkg_version("sherlock_project")
     except PackageNotFoundError:
-        pyproject_path: pathlib.Path = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
-        with pyproject_path.open("rb") as f:
-            pyproject_data = tomli.load(f)
-        return pyproject_data["tool"]["poetry"]["version"]
+        # VENDORED PATCH (sherlock-web): Render pe sherlock-project pip
+        # package installed nahi hai (vendored copy use hoti hai), isliye
+        # version() fail hota hai; fallback pyproject.toml bhi repo me
+        # nahi hai. Dono na milen to hardcoded version do — warna import
+        # hi fail ho jata hai aur scan worker exit 1 se band ho jata hai.
+        try:
+            pyproject_path: pathlib.Path = pathlib.Path(__file__).resolve().parent.parent / "pyproject.toml"
+            with pyproject_path.open("rb") as f:
+                pyproject_data = tomli.load(f)
+            return pyproject_data["tool"]["poetry"]["version"]
+        except Exception:
+            return "0.16.2"
 
 # This variable is only used to check for ImportErrors induced by users running as script rather than as module or package
 import_error_test_var = None
